@@ -201,19 +201,7 @@ def fetch_siemens_psirt(limit=10):
         m = re.search(r'(ssa-\d+)', " ".join(t or "" for t in texts).lower())
         return ("https://cert-portal.siemens.com/productcert/html/" + m.group(1) + ".html") if m else ""
 
-    # 1) RSS
-    try:
-        d = _fetch_feed("https://cert-portal.siemens.com/productcert/rss/advisories.rss")
-        out = [{"title": (e.get("title") or "").strip(),
-                "link": e.get("link", "") or _html_link(e.get("title"), e.get("link")),
-                "date": _fmt_entry_date(e), "vendor": "Siemens"} for e in d.entries[:limit]]
-        out = [o for o in out if o["title"]]
-        if out:
-            return out, "live"
-    except Exception as ex:
-        print(f"  Siemens RSS error: {ex}", file=sys.stderr)
-
-    # 2) CSAF ROLIE (TLP:WHITE) JSON feed
+    # 1) CSAF ROLIE (TLP:WHITE) JSON — Siemens' current, maintained feed (freshest)
     try:
         data = _get_json("https://cert-portal.siemens.com/productcert/csaf/ssa-feed-tlp-white.json")
         entries = ((data.get("feed") or {}).get("entry")) or []
@@ -223,7 +211,7 @@ def fetch_siemens_psirt(limit=10):
         out = []
         for en in entries[:limit]:
             title = (en.get("title") or en.get("id") or "").strip()
-            if not title:
+            if not title or "deprecated" in title.lower():
                 continue
             href = ""
             for lk in (en.get("link") or []):
@@ -232,16 +220,34 @@ def fetch_siemens_psirt(limit=10):
                     if lk.get("rel") == "self":
                         break
             link = _html_link(en.get("id"), title, href) or href or "https://cert-portal.siemens.com/productcert/"
-            dt = ""
             try:
                 dt = datetime.datetime.strptime(_when(en)[:10], "%Y-%m-%d").strftime("%b %d, %Y")
             except Exception:
                 dt = ""
             out.append({"title": title, "link": link, "date": dt, "vendor": "Siemens"})
-        return (out, "live") if out else ([], "error")
+        if out:
+            return out, "live"
     except Exception as ex:
         print(f"  Siemens CSAF error: {ex}", file=sys.stderr)
-        return [], "error"
+
+    # 2) RSS fallback (Siemens deprecated this; drop their 'deprecated' banner entry)
+    try:
+        d = _fetch_feed("https://cert-portal.siemens.com/productcert/rss/advisories.rss")
+        out = []
+        for e in d.entries[:limit + 4]:
+            title = (e.get("title") or "").strip()
+            if not title or "deprecated" in title.lower():
+                continue
+            out.append({"title": title, "link": e.get("link", "") or _html_link(title),
+                        "date": _fmt_entry_date(e), "vendor": "Siemens"})
+            if len(out) >= limit:
+                break
+        if out:
+            return out, "live"
+    except Exception as ex:
+        print(f"  Siemens RSS error: {ex}", file=sys.stderr)
+
+    return [], "error"
 
 def fetch_nvd_ics(limit=12, days=45):
     """Recent CVEs mentioning ICS vendors, via NVD 2.0 API (keyword search)."""
