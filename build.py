@@ -125,46 +125,122 @@ def _fetch_feed(url):
     r.raise_for_status()
     return feedparser.parse(r.content)
 
-def fetch_cisa_ics(limit=12):
-    """CISA ICS advisories.
+_CISA_ROWS_CACHE = None  # parsed + date-sorted rows, shared by the ICS and medical fetchers
 
-    CISA's own site (cisa.gov) blocks automated clients (HTTP 403), so instead
-    of scraping it we read the ICS Advisory Project's maintained dataset on
-    GitHub — a community mirror of every CISA ICS advisory, refreshed regularly.
-    GitHub is reliably reachable from CI, so this stays green. Each row still
-    links back to the official CISA advisory page for a human to open."""
+def _load_cisa_rows():
+    """Download and parse the ICS Advisory Project master CSV once per run.
+
+    CISA's own site blocks automated clients (HTTP 403), so we read this
+    maintained GitHub mirror of every CISA ICS advisory instead. Rows are
+    date-sorted newest-first and cached so ICS + medical share one download."""
+    global _CISA_ROWS_CACHE
+    if _CISA_ROWS_CACHE is not None:
+        return _CISA_ROWS_CACHE
     import csv as _csv, io as _io
     url = ("https://raw.githubusercontent.com/icsadvprj/ICS-Advisory-Project/"
            "main/ICS-CERT_ADV/CISA_ICS_ADV_Master.csv")
+    r = requests.get(url, headers=UA, timeout=45)
+    r.raise_for_status()
+    rows = list(_csv.DictReader(_io.StringIO(r.text)))
+    def pdate(s):
+        for f in ("%m/%d/%Y", "%Y-%m-%d", "%m/%d/%y"):
+            try:
+                return datetime.datetime.strptime((s or "").strip(), f)
+            except Exception:
+                pass
+        return None
+    dated = [(pdate(x.get("Original_Release_Date", "")), x) for x in rows]
+    dated = [t for t in dated if t[0]]
+    dated.sort(key=lambda t: t[0], reverse=True)
+    _CISA_ROWS_CACHE = dated
+    return dated
+
+def _cisa_items(prefix, path, limit):
+    out = []
+    for dt, x in _load_cisa_rows():
+        num = (x.get("ICS-CERT_Number") or "").strip()
+        if not num.upper().startswith(prefix):
+            continue
+        title = (x.get("ICS-CERT_Advisory_Title") or "").strip()
+        if not title:
+            continue
+        out.append({"title": title,
+                    "link": "https://www.cisa.gov/news-events/" + path + "/" + num,
+                    "date": dt.strftime("%b %d, %Y"),
+                    "vendor": (x.get("Vendor") or "").strip()})
+        if len(out) >= limit:
+            break
+    return out
+
+def fetch_cisa_ics(limit=12):
+    """CISA ICS advisories (ICSA-*), via the ICS Advisory Project GitHub mirror."""
     try:
-        r = requests.get(url, headers=UA, timeout=45)
-        r.raise_for_status()
-        rows = list(_csv.DictReader(_io.StringIO(r.text)))
-        def pdate(s):
-            for f in ("%m/%d/%Y", "%Y-%m-%d", "%m/%d/%y"):
-                try:
-                    return datetime.datetime.strptime((s or "").strip(), f)
-                except Exception:
-                    pass
-            return None
-        dated = [(pdate(x.get("Original_Release_Date", "")), x) for x in rows]
-        dated = [t for t in dated if t[0]]
-        dated.sort(key=lambda t: t[0], reverse=True)
-        out = []
-        for dt, x in dated[:limit]:
-            num = (x.get("ICS-CERT_Number") or "").strip()
-            title = (x.get("ICS-CERT_Advisory_Title") or "").strip()
-            if not title:
-                continue
-            link = ("https://www.cisa.gov/news-events/ics-advisories/" + num
-                    if num.upper().startswith("ICSA")
-                    else "https://www.cisa.gov/news-events/cybersecurity-advisories")
-            out.append({"title": title, "link": link,
-                        "date": dt.strftime("%b %d, %Y"),
-                        "vendor": (x.get("Vendor") or "").strip()})
+        out = _cisa_items("ICSA", "ics-advisories", limit)
         return (out, "live") if out else ([], "error")
     except Exception as ex:
         print(f"  CISA (ICS Advisory Project) error: {ex}", file=sys.stderr)
+        return [], "error"
+
+def fetch_cisa_medical(limit=10):
+    """CISA ICS *medical* advisories (ICSMA-*), from the same maintained dataset."""
+    try:
+        out = _cisa_items("ICSMA", "ics-medical-advisories", limit)
+        return (out, "live") if out else ([], "error")
+    except Exception as ex:
+        print(f"  CISA medical (ICSMA) error: {ex}", file=sys.stderr)
+        return [], "error"
+
+def fetch_siemens_psirt(limit=10):
+    """Siemens ProductCERT advisories (vendor PSIRT).
+
+    Tries the RSS feed first, then falls back to Siemens' CSAF ROLIE (TLP:WHITE)
+    JSON feed — the machine-readable advisory stream they maintain for automation.
+    Whichever responds wins; if Siemens blocks the runner entirely it degrades to
+    seed and shows stale, like every other source."""
+    def _html_link(*texts):
+        m = re.search(r'(ssa-\d+)', " ".join(t or "" for t in texts).lower())
+        return ("https://cert-portal.siemens.com/productcert/html/" + m.group(1) + ".html") if m else ""
+
+    # 1) RSS
+    try:
+        d = _fetch_feed("https://cert-portal.siemens.com/productcert/rss/advisories.rss")
+        out = [{"title": (e.get("title") or "").strip(),
+                "link": e.get("link", "") or _html_link(e.get("title"), e.get("link")),
+                "date": _fmt_entry_date(e), "vendor": "Siemens"} for e in d.entries[:limit]]
+        out = [o for o in out if o["title"]]
+        if out:
+            return out, "live"
+    except Exception as ex:
+        print(f"  Siemens RSS error: {ex}", file=sys.stderr)
+
+    # 2) CSAF ROLIE (TLP:WHITE) JSON feed
+    try:
+        data = _get_json("https://cert-portal.siemens.com/productcert/csaf/ssa-feed-tlp-white.json")
+        entries = ((data.get("feed") or {}).get("entry")) or []
+        def _when(en):
+            return (en.get("updated") or en.get("published") or "")
+        entries = sorted(entries, key=_when, reverse=True)
+        out = []
+        for en in entries[:limit]:
+            title = (en.get("title") or en.get("id") or "").strip()
+            if not title:
+                continue
+            href = ""
+            for lk in (en.get("link") or []):
+                if isinstance(lk, dict) and lk.get("href"):
+                    href = lk["href"]
+                    if lk.get("rel") == "self":
+                        break
+            link = _html_link(en.get("id"), title, href) or href or "https://cert-portal.siemens.com/productcert/"
+            dt = ""
+            try:
+                dt = datetime.datetime.strptime(_when(en)[:10], "%Y-%m-%d").strftime("%b %d, %Y")
+            except Exception:
+                dt = ""
+            out.append({"title": title, "link": link, "date": dt, "vendor": "Siemens"})
+        return (out, "live") if out else ([], "error")
+    except Exception as ex:
+        print(f"  Siemens CSAF error: {ex}", file=sys.stderr)
         return [], "error"
 
 def fetch_nvd_ics(limit=12, days=45):
@@ -220,8 +296,17 @@ def fetch_threatfox_ot(limit=15):
                           json={"query": "get_iocs", "days": 3}, headers=hdr, timeout=30)
         r.raise_for_status()
         data = r.json()
-        ot_fams = ("stuxnet", "triton", "trisis", "industroyer", "pipedream",
-                   "incontroller", "frostygoop", "havex", "blackenergy", "plc", "scada", "ics")
+        ot_fams = (
+            # ICS/OT-specific malware families
+            "stuxnet", "triton", "trisis", "industroyer", "crashoverride", "pipedream",
+            "incontroller", "frostygoop", "fuxnet", "cosmicenergy", "havex", "blackenergy",
+            # OT-adjacent terms, protocols and asset types
+            "plc", "scada", "ics", "modbus", "s7comm", "codesys", "opc", "iec-104", "hmi", "rtu",
+            # IoT/OT botnets and routers commonly abused in OT-adjacent intrusions
+            "mirai", "gafgyt", "mozi", "iot",
+            # initial-access tooling frequently seen on the IT side of OT intrusions
+            "cobalt strike", "cobaltstrike",
+        )
         out = []
         for ioc in data.get("data", []):
             mal = (ioc.get("malware_printable") or "").lower()
@@ -292,9 +377,25 @@ def _nvd_severity(metrics):
 # =============================================================================
 # Assemble data (live or offline)
 # =============================================================================
+SEED_EXTRA = {  # inline fallback for the v1.2 sections (keeps build.py self-contained)
+    "medical": [
+        {"title": "Baxter Connex Health Portal — sample", "vendor": "Baxter", "date": "sample",
+         "link": "https://www.cisa.gov/news-events/cybersecurity-advisories"},
+        {"title": "Smiths Medical infusion pump — sample", "vendor": "Smiths Medical", "date": "sample",
+         "link": "https://www.cisa.gov/news-events/cybersecurity-advisories"},
+    ],
+    "siemens": [
+        {"title": "Siemens ProductCERT advisory — sample (feed not reachable from this runner)",
+         "vendor": "Siemens", "date": "sample", "link": "https://cert-portal.siemens.com/productcert/"},
+    ],
+}
+
 def load_seed():
     with open(os.path.join(HERE, "seed_data.json"), encoding="utf-8") as f:
-        return json.load(f)
+        seed = json.load(f)
+    for k, v in SEED_EXTRA.items():
+        seed.setdefault(k, v)
+    return seed
 
 def gather():
     seed = load_seed()
@@ -318,6 +419,8 @@ def gather():
 
     data["sections"]["cisa"] = section("CISA ICS advisories", fetch_cisa_ics, "cisa")
     data["sections"]["cves"] = section("NVD ICS CVEs", fetch_nvd_ics, "cves")
+    data["sections"]["medical"] = section("CISA medical (ICSMA)", fetch_cisa_medical, "medical")
+    data["sections"]["siemens"] = section("Siemens ProductCERT", fetch_siemens_psirt, "siemens")
     data["sections"]["iocs"] = section("ThreatFox OT IOCs", fetch_threatfox_ot, "iocs")
     data["sections"]["news"] = section("OT security news", fetch_news, "news")
     return data
@@ -342,12 +445,23 @@ def badge(status):
 def sev_class(sev):
     return {"CRITICAL": "crit", "HIGH": "high", "MEDIUM": "med", "LOW": "low"}.get((sev or "").upper(), "muted")
 
+def vendor_slug(v):
+    t = (v or "").lower()
+    if "siemens" in t: return "siemens"
+    if "schneider" in t: return "schneider"
+    if "rockwell" in t or "allen" in t: return "rockwell"
+    if "moxa" in t: return "moxa"
+    if "mitsubishi" in t: return "mitsubishi"
+    if "hitachi" in t: return "hitachi"
+    return "other"
+
 def render(data):
     S = data["sections"]
 
     def card_cisa(sec):
         rows = "".join(
-            f'<li><a href="{e(i.get("link"))}" target="_blank" rel="noopener">{e(i.get("title"))}</a>'
+            f'<li data-vendor="{vendor_slug(i.get("vendor"))}">'
+            f'<a href="{e(i.get("link"))}" target="_blank" rel="noopener">{e(i.get("title"))}</a>'
             f'{meta(i.get("vendor"), i.get("date"))}</li>'
             for i in sec["items"]) or '<li class="empty">No advisories.</li>'
         return card("CISA ICS Advisories", len(sec["items"]), sec, rows,
@@ -355,7 +469,8 @@ def render(data):
 
     def card_cves(sec):
         rows = "".join(
-            f'<li><a href="{e(i.get("link"))}" target="_blank" rel="noopener">{e(i.get("id"))}</a> '
+            f'<li data-vendor="{vendor_slug(i.get("vendor"))}" data-score="{i.get("score") if i.get("score") is not None else 0}">'
+            f'<a href="{e(i.get("link"))}" target="_blank" rel="noopener">{e(i.get("id"))}</a> '
             f'<span class="sev sev-{sev_class(i.get("severity"))}">{e(i.get("severity") or "—")}'
             f'{(" "+str(i["score"])) if i.get("score") is not None else ""}</span>'
             f'<span class="desc">{e(i.get("desc"))}</span>'
@@ -369,9 +484,9 @@ def render(data):
             f'<li><a href="{e(i.get("link"))}" target="_blank" rel="noopener"><code>{e(i.get("ioc"))}</code></a>'
             f'<span class="tag">{e(i.get("malware"))}</span>'
             f'{meta(i.get("type"))}</li>'
-            for i in sec["items"]) or '<li class="empty">No OT-tagged IOCs (needs abuse.ch key).</li>'
+            for i in sec["items"]) or '<li class="empty">No IOCs yet — add a free ABUSE_CH_API_KEY secret to populate.</li>'
         return card("OT-Tagged IOCs", len(sec["items"]), sec, rows,
-                    "Indicators tied to ICS malware families (abuse.ch ThreatFox).")
+                    "Indicators tied to ICS malware and OT-adjacent threats (abuse.ch ThreatFox).")
 
     def card_news(sec):
         rows = "".join(
@@ -380,6 +495,22 @@ def render(data):
             for i in sec["items"]) or '<li class="empty">No news.</li>'
         return card("Security News", len(sec["items"]), sec, rows,
                     "OT/ICS-relevant headlines.")
+
+    def card_medical(sec):
+        rows = "".join(
+            f'<li><a href="{e(i.get("link"))}" target="_blank" rel="noopener">{e(i.get("title"))}</a>'
+            f'{meta(i.get("vendor"), i.get("date"))}</li>'
+            for i in sec["items"]) or '<li class="empty">No medical advisories.</li>'
+        return card("CISA Medical (ICSMA) Advisories", len(sec["items"]), sec, rows,
+                    "CISA advisories for networked medical devices (ICSMA).")
+
+    def card_siemens(sec):
+        rows = "".join(
+            f'<li><a href="{e(i.get("link"))}" target="_blank" rel="noopener">{e(i.get("title"))}</a>'
+            f'{meta(i.get("date"))}</li>'
+            for i in sec["items"]) or '<li class="empty">Siemens ProductCERT feed not reachable from this runner.</li>'
+        return card("Siemens ProductCERT (PSIRT)", len(sec["items"]), sec, rows,
+                    "Vendor advisories direct from Siemens ProductCERT. Rockwell: see the CISA card (no public PSIRT feed).")
 
     def card_map():
         land = _world_path()
@@ -427,7 +558,9 @@ def render(data):
     # leaving no empty grid gaps
     cards = (card_map() +
              card_cisa(S["cisa"]) + card_iocs(S["iocs"]) +
-             card_cves(S["cves"]) + card_malware() +
+             card_cves(S["cves"]) +
+             card_medical(S["medical"]) + card_siemens(S["siemens"]) +
+             card_malware() +
              card_proto() + card_news(S["news"]))
 
     return PAGE.replace("{{GENERATED}}", e(data["generated"])).replace("{{CARDS}}", cards)
@@ -480,6 +613,15 @@ header.top{display:flex;align-items:center;justify-content:space-between;gap:16p
 .ticker b{color:var(--ink)}
 .ticker .live::before{content:"● ";color:var(--ok);animation:blink 2.4s ease-in-out infinite}
 @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+.filters{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 18px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.filters .flabel{font:700 10px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin-right:2px}
+.chips{display:flex;gap:7px;flex-wrap:wrap}
+.chip{font:600 11px/1 var(--mono);letter-spacing:.03em;color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:999px;padding:7px 12px;cursor:pointer;transition:color .18s ease,border-color .18s ease,background .18s ease}
+.chip:hover{color:var(--ink);border-color:rgba(34,211,238,.45)}
+.chip.on{color:#04121A;background:var(--fire-x);border-color:transparent;font-weight:700}
+.chip.sevtoggle{margin-left:auto}
+.chip.sevtoggle.on{color:#1A0A00;background:var(--warn)}
+ul.rows li.hide{display:none}
 .mapcard{grid-column:1 / -1}
 .worldwrap{position:relative;border:1px solid var(--line);border-radius:12px;background:radial-gradient(1200px 500px at 50% -10%,rgba(34,211,238,.06),transparent 70%),var(--panel-2);overflow:hidden;margin-top:4px}
 .worldwrap svg{display:block;width:100%;height:auto}
@@ -548,17 +690,35 @@ footer .note{margin-top:8px;color:var(--muted)}
   <div class="ticker">
     <span class="live">CISA ICS advisories</span>
     <span>Industrial-vendor CVEs</span>
+    <span>Medical (ICSMA)</span>
+    <span>Siemens PSIRT</span>
     <span>OT-tagged IOCs</span>
     <span>ICS malware reference</span>
     <span>Protocol exposure</span>
   </div>
+  <div class="filters" id="filters" hidden>
+    <span class="flabel">Filter advisories &amp; CVEs</span>
+    <div class="chips" id="vchips">
+      <button type="button" class="chip on" data-v="all">All vendors</button>
+      <button type="button" class="chip" data-v="siemens">Siemens</button>
+      <button type="button" class="chip" data-v="schneider">Schneider</button>
+      <button type="button" class="chip" data-v="rockwell">Rockwell</button>
+      <button type="button" class="chip" data-v="moxa">Moxa</button>
+      <button type="button" class="chip" data-v="mitsubishi">Mitsubishi</button>
+      <button type="button" class="chip" data-v="hitachi">Hitachi</button>
+      <button type="button" class="chip" data-v="other">Other</button>
+    </div>
+    <button type="button" class="chip sevtoggle" id="sevtoggle">CVSS &#8805; 7</button>
+  </div>
   <div class="grid">{{CARDS}}</div>
   <footer>
     <b>OT Threat Radar</b> — a static dashboard rebuilt on a schedule from free public sources:
-    CISA ICS Advisories (via the ICS Advisory Project), NVD, abuse.ch ThreatFox, and public security RSS. Reference sections are curated.
+    CISA ICS &amp; medical (ICSMA) advisories (via the ICS Advisory Project), NVD, abuse.ch ThreatFox, Siemens ProductCERT, and public security RSS. Reference sections are curated.
     For defensive, educational use. Verify every indicator against its primary source before acting.
     <div class="note">Sources update independently; a card marked ▲ STALE or ◆ SAMPLE means that feed
     hasn't refreshed (often a missing API key) — the rest of the page is still current.</div>
+    <div class="note">Machine-readable for SOC/SIEM ingestion: <a href="feed.json">JSON feed</a> ·
+    <a href="advisories.xml">RSS (advisories + CVEs)</a>.</div>
   </footer>
 </div>
 <script>
@@ -568,7 +728,8 @@ footer .note{margin-top:8px;color:var(--muted)}
     var el=card.querySelector('.cnt'); if(!el) return;
     var t=parseInt(el.textContent,10); if(isNaN(t)) return;
     var dur=900, start=null;
-    function step(ts){ if(!start) start=ts; var p=Math.min((ts-start)/dur,1);
+    function step(ts){ if(el.getAttribute('data-lock')==='1') return;
+      if(!start) start=ts; var p=Math.min((ts-start)/dur,1);
       el.textContent=Math.round(p*t); if(p<1) requestAnimationFrame(step); }
     requestAnimationFrame(step);
   }
@@ -584,8 +745,125 @@ footer .note{margin-top:8px;color:var(--muted)}
   },{threshold:.12, rootMargin:'0px 0px -40px 0px'});
   cards.forEach(function(c,i){ c.style.transitionDelay=(Math.min(i,7)*55)+'ms'; io.observe(c); });
 })();
+
+// ---- vendor / severity filtering (progressive enhancement) ----
+(function(){
+  var bar=document.getElementById('filters'); if(!bar) return;
+  bar.hidden=false;
+  var vchips=[].slice.call(document.querySelectorAll('#vchips .chip'));
+  var sevBtn=document.getElementById('sevtoggle');
+  var scope=[].slice.call(document.querySelectorAll('li[data-vendor]'));
+  var vendor='all', sevOnly=false;
+  function apply(){
+    scope.forEach(function(li){
+      var okV = vendor==='all' || li.getAttribute('data-vendor')===vendor;
+      var okS = !sevOnly || !li.hasAttribute('data-score') ||
+                parseFloat(li.getAttribute('data-score')||'0') >= 7;
+      li.classList.toggle('hide', !(okV && okS));
+    });
+    document.querySelectorAll('.card').forEach(function(card){
+      var lis=card.querySelectorAll('li[data-vendor]'); if(!lis.length) return;
+      var vis=0; [].forEach.call(lis,function(li){ if(!li.classList.contains('hide')) vis++; });
+      var cnt=card.querySelector('.cnt'); if(cnt){ cnt.setAttribute('data-lock','1'); cnt.textContent=vis; }
+    });
+  }
+  vchips.forEach(function(c){ c.addEventListener('click',function(){
+    vchips.forEach(function(x){ x.classList.remove('on'); });
+    c.classList.add('on'); vendor=c.getAttribute('data-v'); apply();
+  });});
+  if(sevBtn) sevBtn.addEventListener('click',function(){
+    sevOnly=!sevOnly; sevBtn.classList.toggle('on',sevOnly); apply();
+  });
+})();
 </script>
 </body></html>"""
+
+# =============================================================================
+# Machine-readable feeds (so a SOC can ingest instead of just viewing)
+# =============================================================================
+def _rfc822(date_str):
+    try:
+        dt = datetime.datetime.strptime((date_str or "").strip(), "%b %d, %Y")
+        return dt.strftime("%a, %d %b %Y 00:00:00 GMT")
+    except Exception:
+        return None
+
+def write_feeds(data):
+    secs = data["sections"]
+    site = "https://uv800.github.io/ot-threat-radar/"
+    def items_of(k): return secs.get(k, {}).get("items", [])
+    def status_of(k): return secs.get(k, {}).get("status", "")
+
+    # ---- feed.json ----
+    feed = {
+        "source": "OT Threat Radar",
+        "url": site,
+        "generated": data["generated"],
+        "sections": {
+            "advisories": {"status": status_of("cisa"), "items": [
+                {"title": i.get("title"), "vendor": i.get("vendor"),
+                 "date": i.get("date"), "link": i.get("link")} for i in items_of("cisa")]},
+            "cves": {"status": status_of("cves"), "items": [
+                {"id": i.get("id"), "severity": i.get("severity"), "score": i.get("score"),
+                 "vendor": i.get("vendor"), "description": i.get("desc"),
+                 "link": i.get("link")} for i in items_of("cves")]},
+            "medical": {"status": status_of("medical"), "items": [
+                {"title": i.get("title"), "vendor": i.get("vendor"), "date": i.get("date"),
+                 "link": i.get("link")} for i in items_of("medical")]},
+            "siemens_psirt": {"status": status_of("siemens"), "items": [
+                {"title": i.get("title"), "vendor": "Siemens", "date": i.get("date"),
+                 "link": i.get("link")} for i in items_of("siemens")]},
+            "iocs": {"status": status_of("iocs"), "items": [
+                {"ioc": i.get("ioc"), "type": i.get("type"), "malware": i.get("malware"),
+                 "link": i.get("link")} for i in items_of("iocs")]},
+            "news": {"status": status_of("news"), "items": [
+                {"title": i.get("title"), "source": i.get("src"),
+                 "date": i.get("date"), "link": i.get("link")} for i in items_of("news")]},
+        },
+    }
+    with open(os.path.join(HERE, "feed.json"), "w", encoding="utf-8") as f:
+        json.dump(feed, f, indent=2, ensure_ascii=False)
+
+    # ---- advisories.xml (RSS 2.0: advisories + CVEs combined) ----
+    def x(s): return html.escape(str(s if s is not None else ""), quote=False)
+    entries = []
+    for i in items_of("cisa"):
+        entries.append({"title": "ICS Advisory: " + (i.get("title") or ""),
+                        "link": i.get("link") or site,
+                        "desc": "Vendor: " + (i.get("vendor") or "n/a") + " · CISA ICS advisory.",
+                        "date": i.get("date"), "cat": i.get("vendor") or "ICS"})
+    for i in items_of("cves"):
+        sev = i.get("severity") or ""; sc = i.get("score")
+        entries.append({"title": (i.get("id") or "CVE") + (f" [{sev} {sc}]" if sev else ""),
+                        "link": i.get("link") or site,
+                        "desc": (i.get("desc") or "") + " · Vendor: " + (i.get("vendor") or "n/a"),
+                        "date": i.get("date"), "cat": sev or "CVE"})
+    for i in items_of("medical"):
+        entries.append({"title": "Medical Advisory: " + (i.get("title") or ""),
+                        "link": i.get("link") or site,
+                        "desc": "Vendor: " + (i.get("vendor") or "n/a") + " · CISA ICS medical advisory (ICSMA).",
+                        "date": i.get("date"), "cat": "ICSMA"})
+    for i in items_of("siemens"):
+        entries.append({"title": "Siemens PSIRT: " + (i.get("title") or ""),
+                        "link": i.get("link") or site,
+                        "desc": "Siemens ProductCERT advisory.",
+                        "date": i.get("date"), "cat": "Siemens"})
+    xml = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<rss version="2.0"><channel>',
+           '<title>OT Threat Radar — ICS Advisories &amp; CVEs</title>',
+           f'<link>{x(site)}</link>',
+           '<description>CISA ICS advisories and industrial-vendor CVEs, rebuilt on a schedule.</description>',
+           f'<lastBuildDate>{x(data["generated"])}</lastBuildDate>']
+    for p in entries:
+        xml += ['<item>', f'<title>{x(p["title"])}</title>', f'<link>{x(p["link"])}</link>',
+                f'<guid isPermaLink="true">{x(p["link"])}</guid>', f'<category>{x(p["cat"])}</category>']
+        rd = _rfc822(p.get("date"))
+        if rd: xml.append(f'<pubDate>{rd}</pubDate>')
+        xml += [f'<description>{x(p["desc"])}</description>', '</item>']
+    xml.append('</channel></rss>')
+    with open(os.path.join(HERE, "advisories.xml"), "w", encoding="utf-8") as f:
+        f.write("\n".join(xml))
+    return len(entries)
 
 # =============================================================================
 if __name__ == "__main__":
@@ -594,4 +872,6 @@ if __name__ == "__main__":
     path = os.path.join(HERE, "index.html")
     with open(path, "w", encoding="utf-8") as f:
         f.write(out)
-    print(f"Wrote {path} ({len(out)} bytes) — mode={'offline' if OFFLINE or requests is None else 'live'}")
+    n = write_feeds(data)
+    print(f"Wrote {path} ({len(out)} bytes); feed.json + advisories.xml ({n} items) — "
+          f"mode={'offline' if OFFLINE or requests is None else 'live'}")
