@@ -1,0 +1,13 @@
+name: Trigger Netlify daily rebuild
+
+on:
+  schedule:
+    - cron: "30 6 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Netlify build hook
+        run: curl -fsSL -X POST -d '{}' "https://api.netlify.com/build_hooks/6b186acae7180146cc9e0d96"
